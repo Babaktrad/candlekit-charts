@@ -23,9 +23,11 @@ import {
   FIB_LEVELS,
   FIB_EXT_LEVELS,
   type Drawing,
+  type DrawingPoint,
   type DrawingLevelStyle,
   type DrawingStyle,
 } from "./types";
+import { isPositionTool, positionMetrics, positionPoints } from "./position";
 import type { DrawingEngine } from "./DrawingEngine";
 import type { Bar } from "../core/types";
 import { drawingXForPoint } from "./coordinateMapping";
@@ -36,8 +38,10 @@ interface Anchor {
 }
 interface Shape {
   drawing: Drawing;
+  points: DrawingPoint[];
   anchors: Anchor[];
   selected: boolean;
+  hovered: boolean;
   draft: boolean;
   anchoredVwapY: number | null;
 }
@@ -65,7 +69,7 @@ class Renderer implements IPrimitivePaneRenderer {
         const by = b?.y == null ? null : b.y * vpr;
         const cx = c?.x == null ? null : c.x * hpr;
         const cy = c?.y == null ? null : c.y * vpr;
-        const pts = s.drawing.points;
+        const pts = s.points;
 
         ctx.save();
         ctx.strokeStyle = style.color;
@@ -396,9 +400,20 @@ class Renderer implements IPrimitivePaneRenderer {
             break;
           case "LongPosition":
           case "ShortPosition":
-            if (ax != null && ay != null && bx != null && by != null) {
-              drawPosition(ctx, tool === "LongPosition", ax, ay, bx, by, style.fill, style.color, W);
-            }
+            drawPosition(
+              ctx,
+              tool === "LongPosition",
+              s.anchors.map((anchor) => ({
+                x: anchor.x == null ? null : anchor.x * hpr,
+                y: anchor.y == null ? null : anchor.y * vpr,
+              })),
+              pts,
+              style.fill,
+              style.color,
+              style.width,
+              s.selected || s.hovered,
+              hpr,
+            );
             break;
           case "Forecast":
             if (ax != null && ay != null && bx != null && by != null) {
@@ -766,21 +781,103 @@ function drawSine(ctx: CanvasRenderingContext2D, ax: number, ay: number, bx: num
   ctx.stroke();
 }
 
-function drawPosition(ctx: CanvasRenderingContext2D, long: boolean, ax: number, ay: number, bx: number, by: number, fill: string | null, color: string, width: number): void {
-  const x1 = Math.min(ax, bx);
-  const x2 = Math.max(ax, bx);
-  const entry = ay;
-  const target = by;
-  const top = Math.min(entry, target);
-  const bottom = Math.max(entry, target);
+function drawPosition(
+  ctx: CanvasRenderingContext2D,
+  long: boolean,
+  anchors: Anchor[],
+  points: readonly DrawingPoint[],
+  fill: string | null,
+  color: string,
+  width: number,
+  showInfo: boolean,
+  hpr: number,
+): void {
+  const entryLeft = anchors[0];
+  const entryRight = anchors[1];
+  const target = anchors[2];
+  const stop = anchors[3];
+  if (!entryLeft || !entryRight || !target || !stop) return;
+  if ([entryLeft, entryRight, target, stop].some((anchor) => anchor.x == null || anchor.y == null)) return;
+
+  const x1 = Math.min(entryLeft.x!, entryRight.x!);
+  const x2 = Math.max(entryLeft.x!, entryRight.x!);
+  const entry = entryLeft.y!;
+  const targetY = target.y!;
+  const stopY = stop.y!;
+  const targetColor = "#26a69a";
+  const stopColor = "#ef5350";
   ctx.save();
-  ctx.globalAlpha = 0.35;
-  ctx.fillStyle = fill ?? (long ? "rgba(34,197,94,0.25)" : "rgba(239,68,68,0.25)");
-  ctx.fillRect(x1, top, x2 - x1, bottom - top);
-  ctx.globalAlpha = 1;
-  ctx.strokeStyle = color || (long ? "#22c55e" : "#ef4444");
-  line(ctx, x1, entry, width, entry);
-  line(ctx, x1, target, width, target);
+  ctx.fillStyle = fill ?? colorWithOpacity(targetColor, 0.14);
+  ctx.fillRect(x1, Math.min(entry, targetY), x2 - x1, Math.abs(targetY - entry));
+  ctx.fillStyle = colorWithOpacity(stopColor, 0.14);
+  ctx.fillRect(x1, Math.min(entry, stopY), x2 - x1, Math.abs(stopY - entry));
+
+  ctx.lineWidth = Math.max(1, width) * hpr;
+  ctx.strokeStyle = color || (long ? targetColor : stopColor);
+  line(ctx, x1, entry, x2, entry);
+  ctx.strokeStyle = targetColor;
+  line(ctx, x1, targetY, x2, targetY);
+  ctx.strokeStyle = stopColor;
+  line(ctx, x1, stopY, x2, stopY);
+
+  // Keep the labels on the drawing and reveal them only for the hovered or
+  // selected object, matching the contextual nature of TradingView's tool.
+  if (showInfo) {
+    const metrics = positionMetrics(long ? "LongPosition" : "ShortPosition", points);
+    if (metrics) {
+      const centerY = (entry + targetY + stopY) / 3;
+      drawPositionLabel(
+        ctx,
+        `Target: ${formatPositionPrice(metrics.target)} (${metrics.targetPercent.toFixed(2)}%)`,
+        x1 + 6 * hpr,
+        targetY - 7 * hpr,
+        hpr,
+        targetColor,
+      );
+      drawPositionLabel(
+        ctx,
+        `Risk/Reward: ${metrics.riskReward.toFixed(2)}`,
+        Math.min(x2 - 120 * hpr, Math.max(x1 + 6 * hpr, (x1 + x2) / 2 - 50 * hpr)),
+        centerY,
+        hpr,
+        color || "#e2e8f0",
+      );
+      drawPositionLabel(
+        ctx,
+        `Stop: ${formatPositionPrice(metrics.stop)} (${metrics.stopPercent.toFixed(2)}%)`,
+        x1 + 6 * hpr,
+        stopY + 15 * hpr,
+        hpr,
+        stopColor,
+      );
+    }
+  }
+  ctx.restore();
+}
+
+function formatPositionPrice(value: number): string {
+  const absolute = Math.abs(value);
+  const digits = absolute >= 1000 ? 2 : absolute >= 1 ? 4 : 6;
+  return value.toFixed(digits).replace(/\.?(0+)$/, "");
+}
+
+function drawPositionLabel(
+  ctx: CanvasRenderingContext2D,
+  value: string,
+  x: number,
+  y: number,
+  hpr: number,
+  color: string,
+): void {
+  ctx.save();
+  ctx.font = `${11 * hpr}px ui-monospace, monospace`;
+  const padding = 4 * hpr;
+  const height = 16 * hpr;
+  const width = ctx.measureText(value).width + padding * 2;
+  ctx.fillStyle = "rgba(15,23,42,0.82)";
+  ctx.fillRect(x, y - height, width, height);
+  ctx.fillStyle = color;
+  ctx.fillText(value, x + padding, y - 4 * hpr);
   ctx.restore();
 }
 
@@ -813,6 +910,7 @@ export class DrawingPrimitive implements ISeriesPrimitive<Time> {
   private chart: IChartApi | null = null;
   private series: AnySeries | null = null;
   private requestUpdate: (() => void) | null = null;
+  private hoveredId: string | null = null;
   private readonly view = new PaneView(this);
 
   constructor(
@@ -841,6 +939,13 @@ export class DrawingPrimitive implements ISeriesPrimitive<Time> {
     this.requestUpdate?.();
   }
 
+  setHoveredId(id: string | null): void {
+    if (this.hoveredId === id) return;
+    this.hoveredId = id;
+    this.updateAllViews();
+    this.redraw();
+  }
+
   updateAllViews(): void {
     if (!this.chart || !this.series) {
       this.shapes = [];
@@ -851,15 +956,20 @@ export class DrawingPrimitive implements ISeriesPrimitive<Time> {
     const draft = this.engine.getDraft();
     if (draft) list.push(draft);
 
-    this.shapes = list.map((d) => ({
+    this.shapes = list.map((d) => {
+      const points = isPositionTool(d.tool) ? positionPoints(d.tool, d.points) : d.points;
+      return {
       drawing: d,
-      anchors: d.points.map((p) => this.project(p)),
+      points,
+      anchors: points.map((p) => this.project(p)),
       selected: d.id === selectedId,
+      hovered: d.id === this.hoveredId,
       draft: draft?.id === d.id,
       anchoredVwapY: d.tool === "AnchoredVWAP" && d.points[0]
         ? this.projectPrice(anchoredVwapPrice(d.points[0].time, this.getBars()))
         : null,
-    }));
+      };
+    });
   }
 
   private project(p: { time: number; price: number; logical?: number }): Anchor {

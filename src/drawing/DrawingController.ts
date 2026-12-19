@@ -18,6 +18,7 @@ import { DrawingEngine } from "./DrawingEngine";
 import { DrawingPrimitive } from "./DrawingPrimitive";
 import { localStorageKV, saveDrawings, loadDrawings, type KVStore } from "./persistence";
 import { FIB_LEVELS, FIB_EXT_LEVELS, type Drawing, type DrawingPoint } from "./types";
+import { createPositionPoints, isPositionTool, positionPoints, POSITION_POINT } from "./position";
 import { drawingTimeForLogical, drawingXForPoint, logicalForDrawingTime } from "./coordinateMapping";
 import { distToSegment, distToLine, distToRay, distToRectEdges, distToEllipse, pointInRect, type Pt } from "./geometry";
 
@@ -104,6 +105,7 @@ export class DrawingController implements ChartPlugin {
     const down = (e: MouseEvent) => this.onDown(e);
     const move = (e: MouseEvent) => this.onMove(e);
     const up = () => this.onUp();
+    const leave = () => this.primitive?.setHoveredId(null);
     const key = (e: KeyboardEvent) => this.onKey(e);
     // The chart element's OWN window. A chart rendered into a second browser
     // window (a detached panel, a popout) receives mouseup / keydown THERE
@@ -112,10 +114,12 @@ export class DrawingController implements ChartPlugin {
     const win = ownerWindowOf(el);
     el.addEventListener("mousedown", down, true);
     el.addEventListener("mousemove", move);
+    el.addEventListener("mouseleave", leave);
     win.addEventListener("mouseup", up);
     win.addEventListener("keydown", key);
     this.cleanup.push(() => el.removeEventListener("mousedown", down, true));
     this.cleanup.push(() => el.removeEventListener("mousemove", move));
+    this.cleanup.push(() => el.removeEventListener("mouseleave", leave));
     this.cleanup.push(() => win.removeEventListener("mouseup", up));
     this.cleanup.push(() => win.removeEventListener("keydown", key));
   }
@@ -208,7 +212,10 @@ export class DrawingController implements ChartPlugin {
         // Lock the current preview point to dp.
         const fixed = draft.points.slice(0, -1).concat(dp);
         if (fixed.length >= need) {
-          this.engine.commit({ ...draft, points: fixed });
+          const points = isPositionTool(tool)
+            ? createPositionPoints(tool, fixed[0]!, fixed[1]!)
+            : fixed;
+          this.engine.commit({ ...draft, points });
           this.suppressPan(false);
         } else {
           // More anchors to place — start previewing the next one.
@@ -250,21 +257,39 @@ export class DrawingController implements ChartPlugin {
     const point = this.localPoint(e);
     if (!point) return;
     const dp = this.unproject(point.x, point.y);
-    if (!dp) return;
 
     // Placement preview.
     if (this.engine.getActiveTool() && this.engine.getDraft()) {
-      this.engine.updateDraftEnd(dp);
+      if (dp) this.engine.updateDraftEnd(dp);
       return;
     }
 
+    if (!this.drag) {
+      const hover = this.hitTest(point.x, point.y);
+      this.primitive?.setHoveredId(hover?.id ?? null);
+      return;
+    }
+    if (!dp) return;
+
     // Drag.
-    if (!this.drag) return;
     const d = this.engine.getById(this.drag.id);
     if (!d) return;
     if (this.drag.kind === "anchor") {
-      const points = d.points.slice();
-      points[this.drag.anchorIndex] = dp;
+      const points = isPositionTool(d.tool) ? positionPoints(d.tool, d.points) : d.points.slice();
+      if (isPositionTool(d.tool)) {
+        const index = this.drag.anchorIndex;
+        if (index === POSITION_POINT.entryLeft) {
+          points[POSITION_POINT.entryLeft] = { ...points[POSITION_POINT.entryLeft]!, time: dp.time, logical: dp.logical };
+          points[POSITION_POINT.target] = { ...points[POSITION_POINT.target]!, time: dp.time, logical: dp.logical };
+          points[POSITION_POINT.stop] = { ...points[POSITION_POINT.stop]!, time: dp.time, logical: dp.logical };
+        } else if (index === POSITION_POINT.entryRight) {
+          points[POSITION_POINT.entryRight] = { ...points[POSITION_POINT.entryRight]!, time: dp.time, logical: dp.logical };
+        } else {
+          points[index] = { ...points[index]!, price: dp.price };
+        }
+      } else {
+        points[this.drag.anchorIndex] = dp;
+      }
       this.engine.setPoints(this.drag.id, points);
       this.report({
         phase: "drag",
@@ -360,7 +385,8 @@ export class DrawingController implements ChartPlugin {
     const timeScale = this.chart.timeScale();
     const width = Math.max(1, timeScale.width());
     const height = Math.max(1, this.chart.paneSize(0).height);
-    const projected = drawing.points.map((point) => this.project(point));
+    const points = isPositionTool(drawing.tool) ? positionPoints(drawing.tool, drawing.points) : drawing.points;
+    const projected = points.map((point) => this.project(point));
     const visible = projected.filter((point): point is Pt => point !== null);
 
     // Keep the complete drawing in the current pane while it is being moved.
@@ -377,7 +403,7 @@ export class DrawingController implements ChartPlugin {
     const toLogical = timeScale.coordinateToLogical((this.drag?.lastPointer.x ?? 0) + dx);
     const logicalDelta = fromLogical == null || toLogical == null ? null : toLogical - fromLogical;
 
-    return drawing.points.map((point, index) => {
+    return points.map((point, index) => {
       const currentIndex = logicalForDrawingTime(point.time, this.getBars()) ?? point.logical;
       const targetLogical = currentIndex != null && logicalDelta != null
         ? Number(currentIndex) + logicalDelta
@@ -437,8 +463,9 @@ export class DrawingController implements ChartPlugin {
     if (selId) {
       const sel = this.engine.getById(selId);
       if (sel) {
-        for (let i = 0; i < sel.points.length; i++) {
-          const pt = this.project(sel.points[i]);
+        const points = isPositionTool(sel.tool) ? positionPoints(sel.tool, sel.points) : sel.points;
+        for (let i = 0; i < points.length; i++) {
+          const pt = this.project(points[i]!);
           if (pt && Math.hypot(pt.x - px, pt.y - py) <= this.tol + 3) {
             return { id: selId, kind: "anchor", anchorIndex: i };
           }
@@ -454,11 +481,12 @@ export class DrawingController implements ChartPlugin {
   }
 
   private bodyHit(d: Drawing, p: Pt): boolean {
-    const a = this.project(d.points[0]);
+    const points = isPositionTool(d.tool) ? positionPoints(d.tool, d.points) : d.points;
+    const a = this.project(points[0]);
     if (!a) return false;
-    const b = d.points[1] ? this.project(d.points[1]) : null;
-    const c = d.points[2] ? this.project(d.points[2]) : null;
-    const allPoints = d.points
+    const b = points[1] ? this.project(points[1]) : null;
+    const c = points[2] ? this.project(points[2]) : null;
+    const allPoints = points
       .map((point) => this.project(point))
       .filter((point): point is Pt => !!point);
     const t = this.tol;
@@ -558,7 +586,21 @@ export class DrawingController implements ChartPlugin {
       case "SineLine":
         return !!b && !!c && (distToSegment(p, a, b) <= t || distToSegment(p, b, c) <= t);
       case "LongPosition":
-      case "ShortPosition":
+      case "ShortPosition": {
+        const target = c;
+        const stop = points[3] ? this.project(points[3]) : null;
+        if (!b || !target || !stop) return false;
+        const x1 = Math.min(a.x, b.x);
+        const x2 = Math.max(a.x, b.x);
+        const entry = { x: a.x, y: a.y };
+        const entryEnd = { x: b.x, y: a.y };
+        const targetEnd = { x: x2, y: target.y };
+        const stopEnd = { x: x2, y: stop.y };
+        return distToSegment(p, entry, entryEnd) <= t
+          || distToSegment(p, { x: x1, y: target.y }, targetEnd) <= t
+          || distToSegment(p, { x: x1, y: stop.y }, stopEnd) <= t
+          || pointInRect(p, { x: x1, y: Math.min(a.y, target.y, stop.y) }, { x: x2, y: Math.max(a.y, target.y, stop.y) });
+      }
       case "Measure":
       case "Forecast":
       case "Callout":

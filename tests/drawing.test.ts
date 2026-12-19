@@ -3,6 +3,7 @@ import { DrawingEngine } from "../src/drawing/DrawingEngine";
 import { DRAWING_TOOL_GROUPS, DRAWING_TOOL_ICONS } from "../src/drawing/icons";
 import { DEFAULT_TOOL_STYLES, FIB_LEVELS, TOOL_POINTS } from "../src/drawing/types";
 import { drawingTimeForLogical, logicalForDrawingTime } from "../src/drawing/coordinateMapping";
+import { createPositionPoints, positionMetrics, positionPoints } from "../src/drawing/position";
 
 const p = (time: number, price: number) => ({ time, price });
 
@@ -39,6 +40,33 @@ describe("drawing whitespace coordinate mapping", () => {
     expect(logicalForDrawingTime(0, bars)).toBe(-1);
     expect(drawingTimeForLogical(-0.5, bars)).toBe(0.5);
     expect(logicalForDrawingTime(6, bars)).toBeCloseTo(2.3333333333);
+  });
+});
+
+describe("position drawing geometry", () => {
+  it("creates entry, target, stop, and right-boundary handles from two clicks", () => {
+    const points = createPositionPoints("LongPosition", p(10, 100), p(20, 110));
+
+    expect(points).toHaveLength(4);
+    expect(points[0]).toEqual(p(10, 100));
+    expect(points[1]).toEqual(p(20, 100));
+    expect(points[2]).toEqual(p(10, 110));
+    expect(points[3]).toEqual(p(10, 90));
+  });
+
+  it("normalizes legacy position drawings and calculates reward/risk metrics", () => {
+    const points = positionPoints("ShortPosition", [p(10, 100), p(20, 90)]);
+    const metrics = positionMetrics("ShortPosition", points);
+
+    expect(points[3]).toEqual(p(10, 110));
+    expect(metrics).toEqual({
+      entry: 100,
+      target: 90,
+      stop: 110,
+      targetPercent: 10,
+      stopPercent: 10,
+      riskReward: 1,
+    });
   });
 });
 
